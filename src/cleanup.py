@@ -13,6 +13,7 @@ file_patterns = [
     "!runtime",
     "index.html",
     "README.md",
+    "lib",
     "CNAME",
 ]
 

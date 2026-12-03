@@ -52,41 +52,6 @@ test('discovery login works with and without the legacy UI navigation API', () =
   assert.equal(legacy.calls.length, 0);
 });
 
-test('registration and signed POST requests preserve native byte arrays', () => {
-  const start = source.jsLib.indexOf('function device_register(');
-  const end = source.jsLib.indexOf('// ============= 其他函数', start);
-  assert.ok(start > 0 && end > start);
-  const nativeBytes = Object.freeze({nativeBytes: [0, -1, -128, 127]});
-  let device;
-  let binaryPosts = 0;
-  const context = vm.createContext({
-    brand: 'Fixture', model: 'Fixture', display: 'Fixture', sdkInt: 30, releaseVersion: '11',
-    sixgodHost: 'https://signer.test', sixgodUser: 'fixture', sixgodAuth: 'fixture',
-    source: {getVariable: () => JSON.stringify(device ? {API: device} : {})},
-    cache: {}, cookie: {}, Get: () => device,
-    put: value => { device = value.API; }, formatNumber: () => '7.3.2.64',
-    Packages: {android: {util: {Base64: {decode: () => nativeBytes}}}},
-    java: {
-      toast() {}, log() {}, base64DecodeToByteArray: () => [0, 255, 128, 127],
-      ajax: request => {
-        if (request.includes('/build-register')) return JSON.stringify({data: {device: {version: '73264'}, url: 'https://fixture.test/register', options: {body: 'AP+Afw==', headers: {}}}});
-        if (request.includes('/build-activate')) return JSON.stringify({data: {url: 'https://fixture.test/activate', options: {}}});
-        if (request.includes('/api/sign')) return JSON.stringify({data: {url: 'https://fixture.test/post', options: {method: 'POST', body: 'AP+Afw==', headers: {'content-type': 'application/octet-stream'}}}});
-        return '{"message":"success"}';
-      },
-    },
-    okhttpPost: (_url, body) => {
-      assert.equal(body, nativeBytes, 'Java RequestBody needs a native byte[]');
-      binaryPosts++;
-      return {install_id_str: 'fixture', device_id_str: 'fixture', device_token: 'x'.repeat(96)};
-    },
-  });
-  vm.runInContext(source.jsLib.slice(start, end), context);
-  assert.equal(vm.runInContext('device_register("API", true)', context), true);
-  vm.runInContext('xGod("okAPI", "/post", "", "payload")', context);
-  assert.equal(binaryPosts, 2);
-});
-
 function discoveryRuntime() {
   const context = vm.createContext({
     source: {loginUrl: ''}, baseUrl: 'https://fixture.test/list?offset=0&algo_type=101&',

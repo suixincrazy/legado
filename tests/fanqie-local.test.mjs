@@ -1,0 +1,132 @@
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {gzipSync, gunzipSync} from 'node:zlib';
+import CryptoJS from 'crypto-js';
+
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const dir = path.join(root, 'lib/fanqie-local');
+const read = name => fs.readFileSync(path.join(dir, name), 'utf8');
+const vectors = JSON.parse(read('vectors.json'));
+const devices = JSON.parse(read('device_vectors.json'));
+const directory = path.join(root, 'conf/storage/book_sources');
+const sources = fs.readdirSync(directory).filter(n => n.endsWith('.json'))
+  .flatMap(n => JSON.parse(fs.readFileSync(path.join(directory, n), 'utf8')))
+  .filter(s => /^https:\/\/reading\.snssdk\.com#mgz0326(?:-legacy)?$/.test(s.bookSourceUrl));
+function runtime() {
+  const scope = vm.createContext({CryptoJS});
+  vm.runInContext(read('fanqie-local.js') + '\n' + read('fanqie-adapter.js'), scope);
+  return scope;
+}
+
+test('SM3, Simon, Ladon and Argus match public protocol vectors', () => {
+  const f = runtime().FQLocal;
+  assert.equal(f.hex(f.sm3([])), vectors.sm3.empty);
+  assert.equal(f.hex(f.sm3(f.utf8('abc'))), vectors.sm3.abc);
+  assert.equal(f.hex(f.sm3(Array(16).fill(0))), vectors.sm3.zero16);
+  const pair = text => [Number(BigInt(text) & 0xffffffffn), Number(BigInt(text) >> 32n)];
+  const encrypted = f.simonBlock(vectors.simon.pt.map(pair), f.simonKeys(vectors.simon.k.map(pair)));
+  assert.deepEqual(Array.from(encrypted, p => String(BigInt(p[0]) + (BigInt(p[1]) << 32n))), vectors.simon.ct);
+  assert.equal(f.ladon(vectors.ladon.khronos, vectors.ladon.aid, f.unhex(vectors.ladon.randomBytes)), vectors.ladon.result);
+  assert.equal(f.argus('aid=1967&device_id=test_device_id&iid=456', '', 1700000000, 1967, 'test_device_id', '', 305419896, 'php55'), vectors.argus_encrypt.result);
+});
+
+test('TTEncrypt and device key exchange preserve public byte vectors and large IDs', () => {
+  const f = runtime().FQLocal;
+  assert.equal(f.hex(f.ttEncrypt(f.utf8(devices.ttencrypt.data), f.unhex(devices.ttencrypt.random32))), devices.ttencrypt.result);
+  assert.equal(f.registerKeyBody(devices.registerkey_req.device_id, f.utf8(devices.registerkey_req.iv)), devices.registerkey_req.content);
+  assert.equal(f.hex(f.decryptKey(devices.decryptkey.input_b64)).toUpperCase(), devices.decryptkey.expect_hex);
+});
+
+test('registration is encrypted locally and preserves user settings', () => {
+  const scope = runtime(), f = scope.FQLocal;
+  let state = {w: 1, token: 'fixture-session'}, deviceId;
+  scope.source = {getVariable: () => JSON.stringify(state), setVariable: text => { state = JSON.parse(text); }};
+  scope.fqGzip = text => Array.from(gzipSync(text));
+  scope.fqHttp = (_runtime, url, headers, body) => {
+    assert.equal(new URL(url).hostname, 'log5-applog.fqnovel.com');
+    assert.equal(headers['x-ss-stub'], CryptoJS.MD5(f.words(body)).toString().toUpperCase());
+    const seed = body.slice(6, 38), fixed = f.unb64('TdTC5rgxYgkOUrPHpnM7pByyRiuCmrWKGWs521cXdST0m69/COjWjSanLjfBqVovHwWlGJKu8pSXMrYqOKrdWA==');
+    const key = f.bytes(CryptoJS.SHA512(f.words(f.bytes(CryptoJS.SHA512(f.words(seed))).concat(fixed))));
+    const plain = f.aes(body.slice(38), key.slice(0, 16), key.slice(16, 32), true);
+    assert.equal(f.hex(plain.slice(0, 64)), CryptoJS.SHA512(f.words(plain.slice(64))).toString());
+    const payload = JSON.parse(gunzipSync(Buffer.from(plain.slice(64))));
+    assert.match(payload.header.device_id, /^[0-9a-f]{16}$/);
+    assert.equal(typeof payload.header.oaid, 'object');
+    assert.equal(payload.header.aid, 1967);
+    deviceId = payload.header.device_id;
+    return {device_id_str: '7276663560427471412', install_id_str: '7276663560427471413'};
+  };
+  vm.runInContext('fqLocalRegister.call(this, "API")', scope);
+  assert.equal(state.API.device_id, '7276663560427471412');
+  assert.equal(state.w, 1); assert.equal(state.token, 'fixture-session');
+  const firstId = deviceId;
+  vm.runInContext('fqLocalRegister.call(this, "API")', scope);
+  assert.notEqual(deviceId, firstId);
+});
+
+test('binary HTTP uses a Java byte array and closes responses on parse failures', () => {
+  const scope = runtime(), f = scope.FQLocal;
+  const native = Object.freeze({nativeByteArray: true});
+  let closed = 0, posted;
+  const builder = {url() { return this; }, post(body) { posted = body; return this; }, addHeader() { return this; }, build() { return {}; }};
+  scope.Packages = {android: {util: {Base64: {decode(text) { assert.equal(text, 'AP+Afw=='); return native; }}}}, okhttp3: {
+    Request: {Builder: function () { return builder; }},
+    MediaType: {parse: type => type},
+    RequestBody: {create(bytes) { assert.equal(bytes, native); return bytes; }},
+    OkHttpClient: function () { return {newCall: () => ({execute: () => ({body: () => ({string: () => 'invalid json'}), isSuccessful: () => true, close: () => closed++})})}; },
+  }};
+  assert.throws(() => scope.fqHttp({}, 'https://reading.snssdk.com/fixture', {}, [0, 255, 128, 127]));
+  assert.equal(posted, native); assert.equal(closed, 1);
+  assert.equal(f.b64([0, 255, 128, 127]), 'AP+Afw==');
+});
+
+test('both embedded libraries load without runtime bindings or preinstalled CryptoJS', () => {
+  assert.equal(sources.length, 2);
+  for (const source of sources) {
+    assert.doesNotMatch(JSON.stringify(source), /91loli|52dns|sixgod/i);
+    assert.ok(source.jsLib.includes(read('fanqie-local.js')));
+    assert.ok(source.jsLib.includes(read('fanqie-adapter.js')));
+    const scope = vm.createContext({});
+    vm.runInContext(source.jsLib.split('// END FANQIE LOCAL')[0], scope);
+    assert.equal(scope.FQLocal.hex(scope.FQLocal.sm3(scope.FQLocal.utf8('abc'))), vectors.sm3.abc);
+    assert.doesNotMatch(read('fanqie-local.js'), /BigInt|\b\d+n\b/);
+  }
+});
+
+test('settings migrate old interface choices and reset without deleting devices or sessions', () => {
+  for (const source of sources) {
+    let state = {API: {device_id: 'fixture'}, urls: ['https://retired.test'], ci0: 0, w: 1};
+    const scope = vm.createContext({
+      source: {getLoginInfo: () => '{}', getVariable: () => JSON.stringify(state), loginUrl: source.loginUrl},
+      put: value => { state = JSON.parse(JSON.stringify(value)); }, Map: () => '', cookie: {getKey: () => ''},
+      cache: {get: () => ''}, java: {longToast() {}}, book: null, chapter: null,
+    });
+    vm.runInContext(source.loginUrl, scope);
+    assert.equal(state.urls, undefined); assert.equal(state.ci0, undefined); assert.equal(state.w, 1);
+    vm.runInContext('test(-2)', scope);
+    assert.equal(state.API.device_id, 'fixture'); assert.equal(state.w, 2);
+    scope.Get = key => state[key];
+    const ui = JSON.parse(vm.runInContext(source.loginUi.replace(/^@js:/, ''), scope));
+    assert.ok(ui.some(field => field.action === 'login_()'));
+    assert.ok(!ui.some(field => /正文接口|随机：|查看历史/.test(field.name)));
+  }
+});
+
+test('modern search fields and chapter URLs survive the native reader parser', () => {
+  const source = sources.find(s => !s.bookSourceUrl.endsWith('-legacy'));
+  const scope = vm.createContext({Get: () => 2, java: {getString: rule => rule.includes('book_name') ? 'Fixture Book' : rule === '$.gender' ? '1' : '', base64Encode: value => Buffer.from(value).toString('base64')}});
+  const code = source.ruleSearch.name.replace(/^<js>|<\/js>$/g, '');
+  assert.equal(vm.runInContext(code, scope), 'Fixture Book');
+  const fn = /function b64Url\([^]*?\n}/.exec(source.ruleToc.chapterList)[0];
+  vm.runInContext("var book_id = '123';" + fn, scope);
+  const address = vm.runInContext("b64Url('456', 'Fixture')", scope);
+  const normalized = new URL(address, source.bookSourceUrl).href;
+  assert.equal(JSON.parse(normalized.slice(normalized.indexOf(',{') + 1)).info, '123%23456');
+  scope.result = '<p>普通正文</p>';
+  const cleaned = vm.runInContext(source.ruleContent.replaceRegex.replace(/^<js>|<\/js>$/g, ''), scope);
+  assert.equal(cleaned, '<p>普通正文</p>');
+});
