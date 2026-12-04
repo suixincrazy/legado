@@ -84,6 +84,72 @@ test('binary HTTP uses a Java byte array and closes responses on parse failures'
   assert.equal(f.b64([0, 255, 128, 127]), 'AP+Afw==');
 });
 
+function contentRuntime(response) {
+  const scope = runtime(), f = scope.FQLocal;
+  let state = {w: 1, token: 'fixture-session', API: {device_id: '7276663560427471412', iid: '7276663560427471413', secret_key: '00'.repeat(16)}};
+  const requests = [];
+  scope.source = {getVariable: () => JSON.stringify(state), setVariable: text => {state = JSON.parse(text);}};
+  scope.fqGzip = text => Array.from(gzipSync(text));
+  scope.fqHttp = (_runtime, url) => {
+    requests.push(new URL(url).pathname);
+    if (url.includes('/crypt/registerkey')) return {data: {key: devices.decryptkey.input_b64}};
+    return response(f, state, requests);
+  };
+  return {scope, requests, state: () => state};
+}
+
+test('Invalid chapter response refreshes the cached key once and decrypts the same chapter', () => {
+  const text = '<p>Public chapter fixture after key renewal.</p>';
+  const r = contentRuntime((f, state) => {
+    if (state.API.secret_key === '00'.repeat(16)) return {code: 0, data: {crypt_status: 2, content: 'Invalid'}};
+    const iv = Array(16).fill(3), encrypted = f.aes(f.utf8(text), f.unhex(devices.decryptkey.expect_hex), iv, false);
+    return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
+  });
+  assert.equal(vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), text);
+  assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
+  assert.equal(r.state().API.secret_key, devices.decryptkey.expect_hex.toLowerCase());
+  assert.equal(r.state().API.device_id, '7276663560427471412');
+  assert.equal(r.state().w, 1);
+  assert.equal(r.state().token, 'fixture-session');
+});
+
+test('a repeated Invalid response stops after one key refresh instead of returning blank content', () => {
+  const r = contentRuntime(() => ({code: 0, data: {crypt_status: 2, content: 'Invalid'}}));
+  assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /密钥|正文/);
+  assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
+});
+
+test('stale cached keys recover from both empty decryption and malformed UTF-8', () => {
+  for (const index of [0, 1]) {
+    const text = '<p>Public chapter fixture after key renewal ' + index + '.</p>';
+    const r = contentRuntime(f => {
+      const iv = Array(16).fill(3), encrypted = f.aes(f.utf8(text), f.unhex(devices.decryptkey.expect_hex), iv, false);
+      return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
+    });
+    assert.equal(vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), text);
+    assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
+    assert.equal(r.state().API.device_id, '7276663560427471412');
+    assert.equal(r.state().token, 'fixture-session');
+  }
+});
+
+test('malformed chapter ciphertext fails without refreshing a valid key', () => {
+  for (const content of ['not-ciphertext', Buffer.alloc(16).toString('base64')]) {
+    const r = contentRuntime(() => ({code: 0, data: {crypt_status: 2, content}}));
+    assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /正文|解密/);
+    assert.deepEqual(r.requests, ['/reading/reader/full/v/']);
+  }
+});
+
+test('empty plaintext stops after one key refresh instead of being cached as a chapter', () => {
+  const r = contentRuntime((f, state) => {
+    const iv = Array(16).fill(3), encrypted = f.aes([], f.unhex(state.API.secret_key), iv, false);
+    return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
+  });
+  assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /正文|解密/);
+  assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
+});
+
 test('both embedded libraries load without runtime bindings or preinstalled CryptoJS', () => {
   assert.equal(sources.length, 2);
   for (const source of sources) {
