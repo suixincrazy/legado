@@ -1,9 +1,0 @@
-!.gitignore
-.idea
-__pycache__/
-node_modules/
-runtime
-*_tmp.*
-*_tmp
-sources
-index.html
