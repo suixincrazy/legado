@@ -271,3 +271,133 @@ test('modern search fields and chapter URLs survive the native reader parser', (
   const cleaned = vm.runInContext(source.ruleContent.replaceRegex.replace(/^<js>|<\/js>$/g, ''), scope);
   assert.equal(cleaned, '<p>普通正文</p>');
 });
+
+test('book review renders score and disabled comment notice by default with a single lightweight request', () => {
+  const scope = runtime(), calls = [];
+  scope.Get = key => ({pl: 0, q: 1, r1: 0}[key] ?? 0);
+  scope.xGod = (type, path, _params, body) => {
+    calls.push({type, path, body: JSON.parse(body)});
+    return {
+      code: 0,
+      data: {
+        common_list_info: {total: 1200, has_more: true},
+        extra: {book_info: {score: '8.7'}, score_text: '1.1万人点评', filter_tag: []},
+        data_list: [],
+      },
+    };
+  };
+  const output = scope.fqLocalBookReview.call(scope, '7143038691944959011', '8.7', {ck: '', page1: 5, tagnum: 0});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].type, 'okAPI');
+  assert.equal(calls[0].path, '/novel/commentapi/comment/list/7143038691944959011/v1?');
+  assert.equal(calls[0].body.count, 1);
+  assert.equal(output, '📊评分：8.7分(1.1万人点评)\nㅤ\n☕【评论】未启用');
+});
+
+test('book review falls back to detail score when comment endpoint fails without breaking book info', () => {
+  for (const pl of [0, 1]) {
+    const scope = runtime(), logs = [];
+    scope.Get = key => ({pl, q: 1, r1: 0}[key] ?? 0);
+    scope.java = {log: msg => logs.push(msg)};
+    scope.xGod = () => { throw new Error('network down'); };
+    const output = scope.fqLocalBookReview.call(scope, '7143038691944959011', '8.7', {ck: '', page1: 2, tagnum: 0});
+    assert.equal(logs.length, 1);
+    assert.equal(output, pl ? '📊评分：8.7分\nㅤ\n☕【评论】加载失败' : '📊评分：8.7分\nㅤ\n☕【评论】未启用');
+  }
+});
+
+test('book review loads comments when enabled and guards out-of-range tags', () => {
+  const scope = runtime(), calls = [];
+  scope.Get = key => ({pl: 1, q: 1, r1: 0}[key] ?? 0);
+  scope.B2E = text => text.replace('[微笑]', '😊');
+  scope.java = {timeFormat: ts => 'T' + ts};
+  scope.xGod = (_type, _path, _params, body) => {
+    calls.push(JSON.parse(body));
+    return {
+      code: 0,
+      log_id: 'log-1',
+      data: {
+        common_list_info: {total: 42, has_more: false},
+        extra: {
+          book_info: {score: '9.9'},
+          score_text: '191万人点评',
+          filter_tag: [{tag_id: '1', tag_name: '最多赞'}, {tag_id: '2', tag_name: '长评', count: 10}],
+          user_comment: {
+            common: {create_timestamp: 100, content: {text: '不错[微笑]'}, user_info: {base_info: {user_name: '读者甲', profile_gender: 1}, user_tag: {fan_rank_num: 3, fan_ranklist_title: ''}}},
+            expand: {score: 10, score_suffix_text: '阅读2小时后点评'},
+            stat: {digg_count: 5, reply_count: 0},
+          },
+        },
+        data_list: [{
+          comment: {
+            comment_id: 'c1',
+            common: {create_timestamp: 200, content: {text: '神作[微笑]'}, user_info: {base_info: {user_name: '读者乙', profile_gender: 0}, user_tag: {fan_rank_num: 1, fan_ranklist_title: ''}}},
+            expand: {score: 8, score_suffix_text: '阅读5小时后点评'},
+            stat: {digg_count: 12, reply_count: 0},
+          },
+        }],
+      },
+    };
+  };
+  const output = scope.fqLocalBookReview.call(scope, '7143038691944959011', '9.9', {ck: '', page1: 2, tagnum: 99, qNames: ['', '默认', '点赞', '最新']});
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].count, 25);
+  assert.match(output, /📊评分：9\.9分\(191万人点评\)/);
+  assert.match(output, /📧【我的评论】/);
+  assert.match(output, /☕【评论】全部\|默认/);
+  assert.match(output, /神作😊/);
+});
+
+test('both Fanqie sources render rating and disabled comment status directly in ruleBookInfo.intro', () => {
+  assert.equal(sources.length, 2);
+  for (const source of sources) {
+    assert.doesNotMatch(source.ruleToc.chapterList, /&&\s*Get\("pl"\)\s*==\s*1/);
+    let state = {API: {device_id: 'fixture', iid: 'fixture-iid', localAlgorithm: 1, time: Date.now()}};
+    const cacheMap = new Map();
+    const scope = vm.createContext({
+      CryptoJS,
+      source: {
+        getLoginInfo: () => '{}',
+        getLoginInfoMap: () => ({get: () => ''}),
+        getVariable: () => JSON.stringify(state),
+        setVariable: text => { state = JSON.parse(text); },
+        loginUrl: source.loginUrl,
+      },
+      book: {bookUrl: 'https://reading.snssdk.com/reading/bookapi/detail/v/?book_id=7143038691944959011'},
+      cookie: {getKey: () => ''},
+      cache: {
+        get: k => cacheMap.get(k) || '',
+        put: (k, v) => cacheMap.set(k, v),
+        delete: k => cacheMap.delete(k),
+      },
+      java: {
+        getString: rule => {
+          const val = rule === '$.book_id' ? '7143038691944959011' : rule === '$.score' ? '8.7' : '';
+          scope.result = val;
+          return val;
+        },
+        md5Encode16: text => 'md5_' + text.slice(-8),
+        log() {},
+      },
+      result: '📍 版权信息：本书的数字版权由 番茄小说 提供并授权发行。',
+    });
+    vm.runInContext(source.jsLib.split('// END FANQIE LOCAL')[0], scope);
+    scope.put = v => { state = JSON.parse(JSON.stringify(v)); };
+    scope.Get = k => state[k];
+    scope.Map = () => '';
+    scope.xGod = () => ({
+      code: 0,
+      data: {
+        common_list_info: {total: 11000},
+        extra: {book_info: {score: '8.7'}, score_text: '1.1万人点评', filter_tag: []},
+        data_list: [],
+      },
+    });
+    const jsBlock = source.ruleBookInfo.intro.slice(source.ruleBookInfo.intro.indexOf('@js:') + 4);
+    const intro = vm.runInContext(jsBlock, scope);
+    assert.ok(!intro.includes('评论加载中~~'));
+    assert.match(intro, /📍 版权信息：本书的数字版权由 番茄小说 提供并授权发行。\nㅤ\n📊评分：8\.7分\(1\.1万人点评\)\nㅤ\n☕【评论】未启用$/);
+    assert.equal(cacheMap.size, 0);
+  }
+});
+
