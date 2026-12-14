@@ -9,7 +9,7 @@ import CryptoJS from 'crypto-js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const dir = path.join(root, 'lib/fanqie-local');
-const read = name => fs.readFileSync(path.join(dir, name), 'utf8');
+const read = name => fs.readFileSync(path.join(dir, name), 'utf8').replace(/\r\n/g, '\n');
 const vectors = JSON.parse(read('vectors.json'));
 const devices = JSON.parse(read('device_vectors.json'));
 const directory = path.join(root, 'conf/storage/book_sources');
@@ -97,6 +97,81 @@ function contentRuntime(response) {
   };
   return {scope, requests, state: () => state};
 }
+
+function chapterHttp(reply) {
+  const scope = runtime(), urls = [], closed = [];
+  const state = {API: {device_id: '7276663560427471412', secret_key: '00'.repeat(16)}};
+  scope.source = {getVariable: () => JSON.stringify(state)};
+  scope.FQLocal.headers = () => ({});
+  scope.Packages = {okhttp3: {
+    Request: {Builder: function () {
+      return {url(value) { this.uri = new URL(value); return this; }, addHeader() {}, build() { return this.uri; }};
+    }},
+    OkHttpClient: function () { return {newCall: url => ({execute() {
+      urls.push(url);
+      const [code, body] = reply(url, scope.FQLocal);
+      return {code: () => code, isSuccessful: () => code === 200, body: () => ({string: () => body}), close: () => closed.push(url)};
+    }})}; },
+  }};
+  return {urls, closed, load: id => scope.fqLocalContent.call(scope, id)};
+}
+
+test('an empty HTTP 200 retries only the requested chapter through the batch endpoint', () => {
+  const id = '7650499885992509977', text = '<p>Chapter text</p>';
+  const http = chapterHttp((url, f) => {
+    if (url.pathname === '/reading/reader/full/v/') return [200, ' \n'];
+    assert.equal(url.pathname, '/reading/reader/batch_full/v');
+    assert.equal(url.searchParams.get('item_ids'), id);
+    const iv = Array(16).fill(3), encrypted = f.aes(f.utf8(text), Array(16).fill(0), iv, false);
+    return [200, JSON.stringify({code: 0, data: {other: {content: 'Invalid'}, [id]: {content: f.b64(iv.concat(encrypted))}}})];
+  });
+  assert.equal(http.load(id), text);
+  assert.equal(http.urls.length, 2);
+  assert.deepEqual(http.closed, http.urls);
+});
+
+test('an empty fallback or mismatched item fails once and HTTP errors are not retried', () => {
+  for (const [code, body, count] of [[200, '', 2], [200, '{"data":{"other":{"content":"wrong"}}}', 2], [403, '', 1]]) {
+    const http = chapterHttp(url => [code, url.pathname.endsWith('/full/v/') ? '' : body]);
+    assert.throws(() => http.load('7650499885992509977'), /正文|HTTP/);
+    assert.equal(http.urls.length, count);
+    assert.deepEqual(http.closed, http.urls);
+  }
+});
+
+test('a JSON null chapter is rejected without treating it as a blank HTTP response', () => {
+  const http = chapterHttp(() => [200, 'null']);
+  assert.throws(() => http.load('7650499885992509977'), /正文/);
+  assert.equal(http.urls.length, 1);
+  assert.deepEqual(http.closed, http.urls);
+});
+
+function publicChapter(overrides = {}, font = 'dc027189e0ba4cd') {
+  const data = {itemId: '7650499885992509977', needPay: 0, isChapterLock: false,
+    content: '<p>七\ue402</p><p>晴朗</p>', chapterWordNumber: '4', ...overrides};
+  return '<style>url(/' + font + '.woff2)</style><script>window.__INITIAL_STATE__=' +
+    JSON.stringify({reader: {chapterData: data}}) + ';\n })()</script>';
+}
+
+test('a blank primary and batch error 110 recover the same complete public chapter', () => {
+  const r = contentRuntime((_f, _state, calls) => calls.length === 1 ? undefined : {code: 110, data: {}});
+  const pages = [];
+  r.scope.java = {ajax(url) { pages.push(url); return publicChapter(); }};
+  const text = vm.runInContext("fqLocalContent.call(this, '7650499885992509977')", r.scope);
+  assert.equal(text, '<p>七月</p><p>晴朗</p>');
+  assert.deepEqual(pages, ['https://fanqienovel.com/reader/7650499885992509977']);
+  assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/reader/batch_full/v']);
+});
+
+test('public chapter fallback rejects previews, wrong IDs, paid content and unknown glyphs', () => {
+  const {scope} = contentRuntime(() => undefined);
+  for (const page of [publicChapter({itemId: 'other'}), publicChapter({isChapterLock: true}),
+    publicChapter({needPay: 1}), publicChapter({chapterWordNumber: '2302'}), publicChapter({}, 'unknown'),
+    publicChapter({content: '<p>\ue123</p>', chapterWordNumber: '1'}), '<html>missing</html>']) {
+    scope.java = {ajax: () => page};
+    assert.throws(() => scope.fqPublicChapter(scope, '7650499885992509977'), /番茄/);
+  }
+});
 
 test('Invalid chapter response refreshes the cached key once and decrypts the same chapter', () => {
   const text = '<p>Public chapter fixture after key renewal.</p>';
