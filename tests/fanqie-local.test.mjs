@@ -113,7 +113,7 @@ function chapterHttp(reply) {
       return {code: () => code, isSuccessful: () => code === 200, body: () => ({string: () => body}), close: () => closed.push(url)};
     }})}; },
   }};
-  return {urls, closed, load: id => scope.fqLocalContent.call(scope, id)};
+  return {urls, closed, load: id => scope.fqLegacyContent(scope, id)};
 }
 
 test('an empty HTTP 200 retries only the requested chapter through the batch endpoint', () => {
@@ -157,7 +157,7 @@ test('a blank primary and batch error 110 recover the same complete public chapt
   const r = contentRuntime((_f, _state, calls) => calls.length === 1 ? undefined : {code: 110, data: {}});
   const pages = [];
   r.scope.java = {ajax(url) { pages.push(url); return publicChapter(); }};
-  const text = vm.runInContext("fqLocalContent.call(this, '7650499885992509977')", r.scope);
+  const text = vm.runInContext("fqLegacyContent(this, '7650499885992509977')", r.scope);
   assert.equal(text, '<p>七月</p><p>晴朗</p>');
   assert.deepEqual(pages, ['https://fanqienovel.com/reader/7650499885992509977']);
   assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/reader/batch_full/v']);
@@ -180,7 +180,7 @@ test('Invalid chapter response refreshes the cached key once and decrypts the sa
     const iv = Array(16).fill(3), encrypted = f.aes(f.utf8(text), f.unhex(devices.decryptkey.expect_hex), iv, false);
     return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
   });
-  assert.equal(vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), text);
+  assert.equal(vm.runInContext("fqLegacyContent(this, 'fixture-item')", r.scope), text);
   assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
   assert.equal(r.state().API.secret_key, devices.decryptkey.expect_hex.toLowerCase());
   assert.equal(r.state().API.device_id, '7276663560427471412');
@@ -190,7 +190,7 @@ test('Invalid chapter response refreshes the cached key once and decrypts the sa
 
 test('a repeated Invalid response stops after one key refresh instead of returning blank content', () => {
   const r = contentRuntime(() => ({code: 0, data: {crypt_status: 2, content: 'Invalid'}}));
-  assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /密钥|正文/);
+  assert.throws(() => vm.runInContext("fqLegacyContent(this, 'fixture-item')", r.scope), /密钥|正文/);
   assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
 });
 
@@ -201,7 +201,7 @@ test('stale cached keys recover from both empty decryption and malformed UTF-8',
       const iv = Array(16).fill(3), encrypted = f.aes(f.utf8(text), f.unhex(devices.decryptkey.expect_hex), iv, false);
       return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
     });
-    assert.equal(vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), text);
+    assert.equal(vm.runInContext("fqLegacyContent(this, 'fixture-item')", r.scope), text);
     assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
     assert.equal(r.state().API.device_id, '7276663560427471412');
     assert.equal(r.state().token, 'fixture-session');
@@ -211,7 +211,7 @@ test('stale cached keys recover from both empty decryption and malformed UTF-8',
 test('malformed chapter ciphertext fails without refreshing a valid key', () => {
   for (const content of ['not-ciphertext', Buffer.alloc(16).toString('base64')]) {
     const r = contentRuntime(() => ({code: 0, data: {crypt_status: 2, content}}));
-    assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /正文|解密/);
+    assert.throws(() => vm.runInContext("fqLegacyContent(this, 'fixture-item')", r.scope), /正文|解密/);
     assert.deepEqual(r.requests, ['/reading/reader/full/v/']);
   }
 });
@@ -221,7 +221,7 @@ test('empty plaintext stops after one key refresh instead of being cached as a c
     const iv = Array(16).fill(3), encrypted = f.aes([], f.unhex(state.API.secret_key), iv, false);
     return {code: 0, data: {crypt_status: 2, content: f.b64(iv.concat(encrypted))}};
   });
-  assert.throws(() => vm.runInContext("fqLocalContent.call(this, 'fixture-item')", r.scope), /正文|解密/);
+  assert.throws(() => vm.runInContext("fqLegacyContent(this, 'fixture-item')", r.scope), /正文|解密/);
   assert.deepEqual(r.requests, ['/reading/reader/full/v/', '/reading/crypt/registerkey', '/reading/reader/full/v/']);
 });
 
@@ -399,5 +399,147 @@ test('both Fanqie sources render rating and disabled comment status directly in 
     assert.match(intro, /📍 版权信息：本书的数字版权由 番茄小说 提供并授权发行。\nㅤ\n📊评分：8\.7分\(1\.1万人点评\)\nㅤ\n☕【评论】未启用$/);
     assert.equal(cacheMap.size, 0);
   }
+});
+
+const DH_PRIME_HEX = 'ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece45b3dc2007cb8a163bf0598da48361c55d39a69163fa8fd24cf5f83655d23dca3ad961c62f356208552bb9ed529077096966d670c354e4abc9804f1746c08ca237327ffffffffffffffff';
+const DH_KEY_HEX = 'ac25c67ddd8f38c1b37a2348828e222e';
+
+function peerEncryptDh(f, clientKeyB64, plaintext, serverPrivBytes) {
+  const prime = f.unhex(DH_PRIME_HEX);
+  const rawKey = f.unb64(clientKeyB64);
+  const clientPub = f.aes(rawKey.slice(16), f.unhex(DH_KEY_HEX), rawKey.slice(0, 16), true);
+  const serverPub = f.modPow([2], serverPrivBytes, prime);
+  const shared = f.modPow(clientPub, serverPrivBytes, prime);
+  const iv = Array(16).fill(7);
+  const ct = f.aes(f.utf8(plaintext), shared.slice(0, 32), iv, false);
+  return {serverKeyB64: f.b64(serverPub), contentB64: f.b64(iv.concat(ct))};
+}
+
+test('DH handshake and AES-256-CBC decryption round-trip cleanly and reject degenerate peer keys', () => {
+  const f = runtime().FQLocal;
+  const serverPriv = Array.from({length: 32}, (_, i) => (i * 17 + 5) & 255);
+  for (const signed of [true, false]) {
+    const hs = f.dhHandshake(signed, Array.from({length: 32}, (_, i) => (i * 11 + 3) & 255), Array(16).fill(9));
+    const {serverKeyB64, contentB64} = peerEncryptDh(f, hs.key, '<p idx="0">测试正文内容</p>', serverPriv);
+    const plain = f.words(f.dhDecrypt(serverKeyB64, contentB64, hs.priv)).toString(CryptoJS.enc.Utf8);
+    assert.equal(plain, '<p idx="0">测试正文内容</p>');
+  }
+  const primeMinus1 = f.unhex(DH_PRIME_HEX); primeMinus1[primeMinus1.length - 1] -= 1;
+  const hs = f.dhHandshake(true, Array(32).fill(5), Array(16).fill(1));
+  const dummyCt = f.b64(Array(32).fill(2));
+  for (const badPeer of [[0], [1], primeMinus1, f.unhex(DH_PRIME_HEX)]) {
+    assert.throws(() => f.dhDecrypt(f.b64(badPeer), dummyCt, hs.priv), /公钥无效/);
+  }
+});
+
+test('fqLocalContent uses DH primary endpoint, reads OkHttp headers, and strips duplicated header wrapper', () => {
+  const scope = runtime(), f = scope.FQLocal;
+  const urls = [], closed = [];
+  const serverPriv = Array.from({length: 32}, (_, i) => (i * 13 + 7) & 255);
+  scope.FQLocal.headers = () => ({});
+  scope.Packages = {okhttp3: {
+    Request: {Builder: function () {
+      const hdrs = {};
+      let uri = null;
+      const b = {
+        url(value) { uri = new URL(value); return b; },
+        addHeader(k, v) { hdrs[k.toLowerCase()] = v; return b; },
+        build() { return {uri, hdrs}; },
+      };
+      return b;
+    }},
+    OkHttpClient: function () { return {newCall: req => ({execute() {
+      urls.push(req.uri);
+      assert.equal(req.uri.hostname, 'novel.snssdk.com');
+      assert.equal(req.uri.pathname, '/api/novel/book/reader/content/v1');
+      const html = '<header><div class="tt-title">第595章 神技！</div></header><article><p idx="0">正文第一段</p><p idx="1">正文第二段</p></article><footer></footer>';
+      const enc = peerEncryptDh(f, req.hdrs.y, html, serverPriv);
+      const respHdrs = {y: enc.serverKeyB64, c: '1'};
+      return {
+        code: () => 200, isSuccessful: () => true,
+        header: name => respHdrs[name.toLowerCase()] ?? null,
+        body: () => ({string: () => JSON.stringify({code: 0, data: {content: enc.contentB64}})}),
+        close: () => closed.push(req.uri),
+      };
+    }})}; },
+  }};
+  const content = scope.fqLocalContent.call(scope, '7718788146132943422', '7650499837250522137');
+  assert.equal(content, '<p idx="0">正文第一段</p><p idx="1">正文第二段</p>');
+  assert.equal(urls.length, 1);
+  assert.deepEqual(closed, urls);
+});
+
+test('fqLocalContent falls back from DH to CM and then to legacy endpoints', () => {
+  const scope = runtime(), f = scope.FQLocal;
+  const serverPriv = Array.from({length: 32}, (_, i) => (i * 19 + 3) & 255);
+  const state = {API: {device_id: '7276663560427471412', iid: '7276663560427471413', secret_key: '00'.repeat(16)}};
+  scope.source = {getVariable: () => JSON.stringify(state), setVariable() {}};
+  const calls = [];
+  scope.fqHttp = (_runtime, url, _headers, body) => {
+    const u = new URL(url);
+    calls.push(u.pathname);
+    if (u.pathname === '/api/novel/book/reader/content/v1') {
+      return {code: 0, data: {novel_data: {book_id: '7650499837250522137'}, content: ''}};
+    }
+    if (u.pathname === '/novelfm/playerapi/full/mget/v1/') {
+      const req = JSON.parse(Buffer.from(body).toString('utf8'));
+      assert.equal(req.book_id, '7650499837250522137');
+      assert.deepEqual(req.item_ids, ['7718788146132943422']);
+      const html = '<header></header><article><html><head></head><body><p idx="0">CM备用正文</p></body></html></article>';
+      const enc = peerEncryptDh(f, req.key, html, serverPriv);
+      return {code: 0, data: {item_infos: {'7718788146132943422': {key: enc.serverKeyB64, content: enc.contentB64}}}};
+    }
+    throw new Error('unexpected url: ' + url);
+  };
+  const cmText = scope.fqLocalContent.call(scope, '7718788146132943422');
+  assert.match(cmText, /<body><p idx="0">CM备用正文<\/p><\/body>/);
+  assert.deepEqual(calls, ['/api/novel/book/reader/content/v1', '/novelfm/playerapi/full/mget/v1/']);
+
+  const legacyCalls = [];
+  scope.fqHttp = (_runtime, url) => {
+    const u = new URL(url);
+    legacyCalls.push(u.pathname);
+    if (u.pathname === '/reading/reader/full/v/') return undefined;
+    if (u.pathname === '/reading/reader/batch_full/v') return {code: 110, data: {}};
+    throw new Error('down');
+  };
+  scope.java = {ajax: () => publicChapter()};
+  const pubText = scope.fqLocalContent.call(scope, '7650499885992509977', '7650499837250522137');
+  assert.equal(pubText, '<p>七月</p><p>晴朗</p>');
+  assert.deepEqual(legacyCalls, [
+    '/api/novel/book/reader/content/v1',
+    '/novelfm/playerapi/full/mget/v1/',
+    '/reading/reader/full/v/',
+    '/reading/reader/batch_full/v',
+  ]);
+});
+
+test('both Fanqie sources pass book_id into fqLocalContent in ruleContent.content', () => {
+  assert.equal(sources.length, 2);
+  for (const source of sources) {
+    assert.match(source.ruleContent.content, /fqLocalContent\.call\(this,\s*item_id,\s*book_id\)/);
+  }
+});
+
+test('adapter ignores broken BigInteger bridge (>1024-bit Infinity) and falls back to pure-JS modPow', () => {
+  const scope = vm.createContext({
+    CryptoJS,
+    Packages: {
+      java: {
+        math: {
+          BigInteger: function (hexStr) {
+            if (String(hexStr).length > 256) throw new Error('Forbidden numeric value: Infinity');
+            return {modPow: () => ({toString: () => '4'})};
+          },
+        },
+      },
+    },
+  });
+  vm.runInContext(read('fanqie-local.js') + '\n' + read('fanqie-adapter.js'), scope);
+  const hs = scope.FQLocal.dhHandshake(true, Array(32).fill(5), Array(16).fill(9));
+  assert.ok(hs.key.length > 100);
+  scope.FQLocal.setModPow(() => { throw new Error('Forbidden numeric value: Infinity'); });
+  const hs2 = scope.FQLocal.dhHandshake(true, Array(32).fill(5), Array(16).fill(9));
+  assert.equal(hs2.key, hs.key);
 });
 
