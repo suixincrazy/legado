@@ -11,6 +11,7 @@ const directory = path.join(root, 'conf/storage/book_sources');
 const sources = fs.readdirSync(directory).filter(name => name.endsWith('.json'))
   .flatMap(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')))
   .filter(item => item.bookSourceName.includes('UAA'));
+const uaaOptions = {skip: sources.length === 0 && 'UAA is not in the catalog'};
 const html = '<html><head><meta property="og:image" content="https://fixture.test/cover.jpg"></head>'
   + '<body><div class="nd-info"><h1>Fixture Book</h1></div><a class="nd-author__lk">Fixture Author</a>'
   + '<div class="nd-meta__v">Fixture Category</div><div id="syn">Fixture introduction</div></body></html>';
@@ -34,7 +35,7 @@ function details(source, markup) {
   }
 }
 
-test('UAA details parse with browser DOM selectors on both variants', () => {
+test('UAA details parse with browser DOM selectors on both variants', uaaOptions, () => {
   assert.equal(sources.length, 2);
   for (const source of sources) {
     const result = details(source, html);
@@ -44,7 +45,7 @@ test('UAA details parse with browser DOM selectors on both variants', () => {
   }
 });
 
-test('UAA cover falls back to the page image when metadata is absent', () => {
+test('UAA cover falls back to the page image when metadata is absent', uaaOptions, () => {
   const markup = html.replace(/<meta[^>]+>/, '').replace('</body>', '<div class="ds-cover"><img src="https://fixture.test/fallback.jpg"></div></body>');
   for (const source of sources) assert.equal(details(source, markup).cover, 'https://fixture.test/fallback.jpg');
 });

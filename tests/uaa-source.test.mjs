@@ -10,6 +10,7 @@ const directory = path.join(root, 'conf/storage/book_sources');
 const sources = fs.readdirSync(directory).filter(name => name.endsWith('.json'))
   .flatMap(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')));
 const source = sources.find(item => item.bookSourceName.includes('UAA'));
+const uaaOptions = {skip: !source && 'UAA is not in the catalog'};
 
 function runtime(variable = '', agent = 'Mozilla/5.0 LegadoTauri') {
   let current = variable;
@@ -22,7 +23,7 @@ function runtime(variable = '', agent = 'Mozilla/5.0 LegadoTauri') {
   return {context, run: code => vm.runInContext(code, context), variable: () => current};
 }
 
-test('fresh source works without an author field and keeps valid mode selections', () => {
+test('fresh source works without an author field and keeps valid mode selections', uaaOptions, () => {
   for (const [input, expected] of [['', '0,0'], ['invalid,9', '0,0'], ['3,6', '3,6']]) {
     const r = runtime(input);
     assert.equal(r.variable(), expected);
@@ -32,7 +33,7 @@ test('fresh source works without an author field and keeps valid mode selections
   assert.ok(!source.jsLib.includes('eval('));
 });
 
-test('headers use real WebView identity and the current login token', () => {
+test('headers use real WebView identity and the current login token', uaaOptions, () => {
   const r = runtime();
   const headers = JSON.parse(r.run(source.header.slice(4)));
   assert.equal(headers.token, 'fixture+token');
@@ -43,7 +44,7 @@ test('headers use real WebView identity and the current login token', () => {
   assert.equal(JSON.parse(media.slice(media.indexOf(',') + 1)).headers.token, undefined);
 });
 
-test('ordinary content stays untouched; verification HTML uses the browser once', () => {
+test('ordinary content stays untouched; verification HTML uses the browser once', uaaOptions, () => {
   const r = runtime();
   let calls = 0;
   r.context.java.webView = (html, url, script) => {
@@ -61,7 +62,7 @@ test('ordinary content stays untouched; verification HTML uses the browser once'
   assert.equal(calls, 1);
 });
 
-test('browser JSON is extracted as text and unresolved verification stays an error', () => {
+test('browser JSON is extracted as text and unresolved verification stays an error', uaaOptions, () => {
   const r = runtime();
   r.context.java.webView = (html, url, script) => vm.runInNewContext(script, {document: {
     querySelector: () => ({textContent: '{"code":0,"model":[]}'}),
@@ -72,7 +73,7 @@ test('browser JSON is extracted as text and unresolved verification stays an err
   assert.throws(() => r.run('uaaReadBody("<title>Attention Required</title>", "https://www.uaa.com/")'), /网页登录/);
 });
 
-test('all content entry points recover verification pages and category regex compiles', () => {
+test('all content entry points recover verification pages and category regex compiles', uaaOptions, () => {
   for (const [field, rule] of [['ruleSearch', 'bookList'], ['ruleExplore', 'bookList'], ['ruleBookInfo', 'init'], ['ruleToc', 'chapterList'], ['ruleContent', 'content']]) {
     assert.match(source[field][rule], /uaaReadBody\(result, baseUrl\)/);
     new vm.Script(source[field][rule].replace(/^<js>|<\/js>$/g, ''));

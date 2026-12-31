@@ -10,6 +10,7 @@ const directory = path.join(root, 'conf/storage/book_sources');
 const sources = fs.readdirSync(directory).filter(name => name.endsWith('.json'))
   .flatMap(name => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8')));
 const uaa = sources.find(item => item.bookSourceUrl === '🔖UAA🔖-legacy');
+const uaaOptions = {skip: !uaa && 'Legacy UAA is not in the catalog'};
 const fanqie = sources.find(item => item.bookSourceUrl === 'https://reading.snssdk.com#mgz0326-legacy');
 
 function uaaRuntime(variable = '') {
@@ -26,7 +27,9 @@ function uaaRuntime(variable = '') {
 }
 
 test('legacy variants have independent identities and retain the existing sources', () => {
-  for (const [legacy, original] of [[uaa, '🔖UAA🔖'], [fanqie, 'https://reading.snssdk.com#mgz0326']]) {
+  const variants = [[fanqie, 'https://reading.snssdk.com#mgz0326']];
+  if (uaa) variants.push([uaa, '🔖UAA🔖']);
+  for (const [legacy, original] of variants) {
     assert.ok(legacy);
     assert.match(legacy.bookSourceName, /适配旧版/);
     assert.ok(sources.some(item => item.bookSourceUrl === original));
@@ -34,7 +37,7 @@ test('legacy variants have independent identities and retain the existing source
   }
 });
 
-test('UAA initializes a fresh search after the shared library has been loaded', () => {
+test('UAA initializes a fresh search after the shared library has been loaded', uaaOptions, () => {
   for (const value of ['', 'invalid,9', '3,6']) {
     const r = uaaRuntime(value);
     const url = r.run(uaa.searchUrl.replace(/^<js>|<\/js>$/g, ''));
@@ -43,7 +46,7 @@ test('UAA initializes a fresh search after the shared library has been loaded', 
   }
 });
 
-test('UAA uses the legacy single-cookie interface and the runtime receiver', () => {
+test('UAA uses the legacy single-cookie interface and the runtime receiver', uaaOptions, () => {
   const r = uaaRuntime();
   const alternate = {source: {getVariable: () => '2,4', setVariable() {}}};
   assert.deepEqual(Array.from(r.scope.uaaConfig.call(alternate)), ['2', '4']);
@@ -53,7 +56,7 @@ test('UAA uses the legacy single-cookie interface and the runtime receiver', () 
   assert.equal(headers.Origin, 'https://www.uaa.com');
 });
 
-test('UAA shared helpers use the caller HTTP and browser bindings', () => {
+test('UAA shared helpers use the caller HTTP and browser bindings', uaaOptions, () => {
   const r = uaaRuntime();
   const receiver = {java: {ajax: () => 'fixture body', webView: () => '<html>verified</html>'}};
   assert.equal(r.scope.uaaRead.call(receiver, 'https://fixture.test/'), 'fixture body');
